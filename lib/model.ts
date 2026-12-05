@@ -127,7 +127,7 @@ export const LEGACY_MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-6';
+export const MODEL_VERSION = 'radar-7';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -286,7 +286,13 @@ export interface FitCurve {
 
 /** The held-out test that chose the curve over the old median-multiple model. The `adj`
  *  columns score the fitted curve with the removed radar-3 adjustments switched back on,
- *  so the dashboard can show what removing them bought. */
+ *  so the dashboard can show what removing them bought. The `miss` figures are the typical
+ *  miss factor (the median of 10^|log10 error|) of the adjusted model and of the flat
+ *  median-multiple model; the `in_p50` / `in_p80` shares are the held-out tokens whose
+ *  market cap falls inside the fit's own P25–P75 / P10–P90 band (stated 50% / 80%), and
+ *  `within_x3` the share within a factor of 3 of the model — the range-honesty check the
+ *  top entries print on their cover. All four are read off the same held-out predictions
+ *  as the RMSEs, so they cost no new fitting and change no model term. */
 export interface Validation {
   cv_folds: number;
   cv_curve_rmse: number;
@@ -299,6 +305,18 @@ export interface Validation {
   walkforward_adj_rmse: number;
   walkforward_median_rmse: number;
   walkforward_n_test: number;
+  cv_miss_adj: number;
+  cv_miss_flat: number;
+  cv_miss_curve_only: number;
+  cv_in_p50: number;
+  cv_in_p80: number;
+  cv_within_x3: number;
+  walkforward_miss_adj: number;
+  walkforward_miss_flat: number;
+  walkforward_miss_curve_only: number;
+  walkforward_in_p50: number;
+  walkforward_in_p80: number;
+  walkforward_within_x3: number;
 }
 
 /** Everything the dashboard needs: the board, the live set, the fit and its test. */
@@ -477,6 +495,13 @@ export function validateFit(protocols: SnapshotProtocol[], asOf: string, model: 
   let adjSe = 0;
   let medianSe = 0;
   let n = 0;
+  // The range-honesty read-off: each held-out token's log10 error under the adjusted
+  // model and under the flat median model, with the training fold's residual SD, so the
+  // band is the fold's own, never the full fit's.
+  const cvErrAdj: number[] = [];
+  const cvErrFlat: number[] = [];
+  const cvErrCurveOnly: number[] = [];
+  const cvSig: number[] = [];
   for (let k = 0; k < folds; k++) {
     const test = sorted.filter((_, i) => i % folds === k);
     const train = sorted.filter((_, i) => i % folds !== k);
@@ -491,6 +516,10 @@ export function validateFit(protocols: SnapshotProtocol[], asOf: string, model: 
       curveOnlySe += eCurveOnly * eCurveOnly;
       adjSe += eAdj * eAdj;
       medianSe += eMedian * eMedian;
+      cvErrAdj.push(eCurve);
+      cvErrFlat.push(eMedian);
+      cvErrCurveOnly.push(eCurveOnly);
+      cvSig.push(fit.resid_sd);
       n++;
     }
   }
@@ -503,6 +532,10 @@ export function validateFit(protocols: SnapshotProtocol[], asOf: string, model: 
   let curveOnlyWSe = 0;
   let adjWSe = 0;
   let medianWSe = 0;
+  const wfErrAdj: number[] = [];
+  const wfErrFlat: number[] = [];
+  const wfErrCurveOnly: number[] = [];
+  const wfSig: number[] = [];
   for (const p of testW) {
     const actual = Math.log10(p.mcap_usd!);
     const eCurve = Math.log10(Math.max(1, curveValue(fitW, p.tvl_usd) * adjustments(p, asOf, model).combined)) - actual;
@@ -513,7 +546,25 @@ export function validateFit(protocols: SnapshotProtocol[], asOf: string, model: 
     curveOnlyWSe += eCurveOnly * eCurveOnly;
     adjWSe += eAdj * eAdj;
     medianWSe += eMedian * eMedian;
+    wfErrAdj.push(eCurve);
+    wfErrFlat.push(eMedian);
+    wfErrCurveOnly.push(eCurveOnly);
+    wfSig.push(fitW.resid_sd);
   }
+  /** The median factor by which a held-out prediction misses. */
+  const miss = (errs: number[]): number => median(errs.map((e) => 10 ** Math.abs(e)));
+  /** The share of held-out tokens inside z residual SDs of their own fold's fit. */
+  const shareIn = (errs: number[], sigs: number[], z: number): number => {
+    let inside = 0;
+    for (let i = 0; i < errs.length; i++) if (Math.abs(errs[i]!) <= z * sigs[i]!) inside++;
+    return inside / Math.max(1, errs.length);
+  };
+  /** The share within a factor of 3 of the model. */
+  const shareWithinX3 = (errs: number[]): number => {
+    let inside = 0;
+    for (const e of errs) if (Math.abs(e) <= Math.log10(3)) inside++;
+    return inside / Math.max(1, errs.length);
+  };
   return {
     cv_folds: folds,
     cv_curve_rmse: Math.sqrt(curveSe / n),
@@ -526,6 +577,18 @@ export function validateFit(protocols: SnapshotProtocol[], asOf: string, model: 
     walkforward_adj_rmse: Math.sqrt(adjWSe / testW.length),
     walkforward_median_rmse: Math.sqrt(medianWSe / testW.length),
     walkforward_n_test: testW.length,
+    cv_miss_adj: miss(cvErrAdj),
+    cv_miss_flat: miss(cvErrFlat),
+    cv_miss_curve_only: miss(cvErrCurveOnly),
+    cv_in_p50: shareIn(cvErrAdj, cvSig, 0.6745),
+    cv_in_p80: shareIn(cvErrAdj, cvSig, 1.2816),
+    cv_within_x3: shareWithinX3(cvErrAdj),
+    walkforward_miss_adj: miss(wfErrAdj),
+    walkforward_miss_flat: miss(wfErrFlat),
+    walkforward_miss_curve_only: miss(wfErrCurveOnly),
+    walkforward_in_p50: shareIn(wfErrAdj, wfSig, 0.6745),
+    walkforward_in_p80: shareIn(wfErrAdj, wfSig, 1.2816),
+    walkforward_within_x3: shareWithinX3(wfErrAdj),
   };
 }
 
